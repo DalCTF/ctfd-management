@@ -122,6 +122,8 @@ _ingest_sort_by_deps() {
 
     [[ "$has_intra_deps" == "true" ]] && \
         log_info "Install order resolved: ${#sorted_paths[@]} challenges"
+
+    return 0
 }
 
 ingest_challenges() {

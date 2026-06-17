@@ -135,72 +135,86 @@ ctfd_upload_challenge_files() {
     return "$any_failed"
 }
 
-# _ctfd_delete_subresources CHALLENGE_ID LIST_ENDPOINT DELETE_PATH_FMT LABEL
-#   Generic best-effort cleanup: list a challenge's owned sub-resources via
-#   LIST_ENDPOINT and DELETE each one. DELETE_PATH_FMT is a printf format string
-#   with a single %s placeholder for the resource id. Failures are logged but do
-#   not abort, mirroring CTFd's lack of cascade deletion guarantees.
-_ctfd_delete_subresources() {
-    local challenge_id="$1" list_endpoint="$2" delete_fmt="$3" label="$4"
+ctfd_replace_declared_challenge_files() {
+    local challenge_data="$1" challenge_id="$2" challenge_path="$3"
+
+    local files_json
+    files_json="$(echo "$challenge_data" | jq -c '.files // []')"
+    [[ "$files_json" == "[]" || "$files_json" == "null" ]] && return 0
 
     local response
-    response="$(ctfd_api_call GET "$list_endpoint")" || {
-        log_warning "Could not list $label for challenge $challenge_id"
+    response="$(ctfd_api_call GET "/api/v1/files?challenge_id=${challenge_id}")" || {
+        log_warning "Could not list files for challenge $challenge_id"
         return 1
     }
 
-    local ids
-    ids="$(echo "$response" | jq -r '.data // [] | .[].id' 2>/dev/null)"
-    [[ -z "$ids" ]] && { log_debug "No existing $label to delete for challenge $challenge_id"; return 0; }
+    log_debug "Replacing declared files only..."
 
-    local id del_endpoint
-    while IFS= read -r id; do
-        [[ -z "$id" || "$id" == "null" ]] && continue
-        printf -v del_endpoint "$delete_fmt" "$id"
-        ctfd_api_call DELETE "$del_endpoint" >/dev/null || \
-            log_warning "Failed to delete $label id $id from challenge $challenge_id"
-        log_debug "Deleted $label id: $id"
-    done <<< "$ids"
+    local any_failed=0
+    while IFS= read -r declared_path; do
+        [[ -z "$declared_path" || "$declared_path" == "null" ]] && continue
+
+        local full_path filename file_ids file_id
+        full_path="$(_resolve_challenge_file "$declared_path" "$challenge_path")" || {
+            any_failed=1
+            continue
+        }
+        filename="$(basename "$full_path")"
+
+        file_ids="$(echo "$response" | jq -r --arg filename "$filename" '
+            .data // []
+            | .[]
+            | select(
+                ((.location // .path // .name // .filename // "") | split("/") | last) == $filename
+              )
+            | .id
+        ' 2>/dev/null)"
+
+        while IFS= read -r file_id; do
+            [[ -z "$file_id" || "$file_id" == "null" ]] && continue
+            ctfd_api_call DELETE "/api/v1/files/$file_id" >/dev/null || {
+                log_warning "Failed to delete existing file '$filename' (ID $file_id)"
+                any_failed=1
+                continue
+            }
+            log_debug "Deleted existing file '$filename' (ID $file_id)"
+        done <<< "$file_ids"
+
+        ctfd_upload_file "$full_path" "$challenge_id" >/dev/null || {
+            log_warning "Failed to upload: $filename"
+            any_failed=1
+            continue
+        }
+        log_debug "Uploaded: $filename"
+    done < <(echo "$challenge_data" | jq -r '.files // [] | .[]')
+
+    return "$any_failed"
 }
 
 ctfd_delete_challenge_files() {
-    _ctfd_delete_subresources "$1" "/api/v1/files?challenge_id=$1" "/api/v1/files/%s" "files"
-}
+    local challenge_id="$1"
 
-# Owned sub-resource deleters used by sync to clear-then-recreate. None of these
-# touch the parent challenge, so its ID is preserved and any prerequisite
-# references other challenges hold remain valid.
-ctfd_delete_challenge_flags() {
-    _ctfd_delete_subresources "$1" "/api/v1/challenges/$1/flags" "/api/v1/flags/%s" "flags"
-}
+    local response
+    response="$(ctfd_api_call GET "/api/v1/files?challenge_id=${challenge_id}")" || {
+        log_warning "Could not list files for challenge $challenge_id"
+        return 1
+    }
 
-ctfd_delete_challenge_tags() {
-    _ctfd_delete_subresources "$1" "/api/v1/challenges/$1/tags" "/api/v1/tags/%s" "tags"
-}
+    local file_ids
+    file_ids="$(echo "$response" | jq -r '.data // [] | .[].id' 2>/dev/null)"
+    [[ -z "$file_ids" ]] && { log_debug "No existing files to delete for challenge $challenge_id"; return 0; }
 
-ctfd_delete_challenge_hints() {
-    _ctfd_delete_subresources "$1" "/api/v1/challenges/$1/hints" "/api/v1/hints/%s" "hints"
-}
-
-# Topics are shared entities; the per-challenge association (ChallengeTopic) is
-# what we remove, hence the ?type=challenge&target_id=<assoc-id> form.
-ctfd_delete_challenge_topics() {
-    _ctfd_delete_subresources "$1" "/api/v1/challenges/$1/topics" "/api/v1/topics?type=challenge&target_id=%s" "topics"
+    local file_id
+    while IFS= read -r file_id; do
+        [[ -z "$file_id" || "$file_id" == "null" ]] && continue
+        ctfd_api_call DELETE "/api/v1/files/$file_id" >/dev/null || \
+            log_warning "Failed to delete file ID $file_id from challenge $challenge_id"
+        log_debug "Deleted file ID: $file_id"
+    done <<< "$file_ids"
 }
 
 # ── Hints ────────────────────────────────────────────────────────────────────
 
-# Hint forms accepted in challenge.yml:
-#   - "a plain string hint"
-#   - { content: "...", title: "...", cost: 10 }
-#   - { key: h2, content: "...", cost: 20, requirements: [h1] }   # gated hint
-# A gated hint stays hidden until the player has unlocked every hint named in
-# its `requirements` (referenced by the other hints' `key`). To make sure gated
-# content is never exposed via the API before its prerequisites are enforced,
-# hints are created in three passes (mirroring ctfcli):
-#   1. POST every hint — gated ones with blank content — recording key → id.
-#   2. PATCH prerequisites onto the gated hints.
-#   3. PATCH the gated hints' real content.
 ctfd_add_hints() {
     local challenge_data="$1" challenge_id="$2"
 
@@ -210,101 +224,33 @@ ctfd_add_hints() {
 
     log_debug "Adding hints..."
 
-    declare -A _hint_id_by_key=()   # local key → created hint id
-    local -a _hint_ids=()           # parallel arrays, indexed by creation order
-    local -a _hint_real_content=()  # real content to reveal in pass 3
-    local -a _hint_req_keys=()      # newline-joined prerequisite keys ("" = none)
-
-    # ── Pass 1: create every hint ──
-    local hint_entry
     while IFS= read -r hint_entry; do
         [[ -z "$hint_entry" || "$hint_entry" == "null" ]] && continue
 
-        local hint_content hint_title hint_cost hint_key req_keys
+        local hint_content hint_cost
+
         if echo "$hint_entry" | jq -e 'type == "string"' >/dev/null 2>&1; then
             hint_content="$(echo "$hint_entry" | jq -r '.')"
-            hint_title=""; hint_cost="0"; hint_key=""; req_keys=""
+            hint_cost="0"
         else
-            hint_content="$(echo "$hint_entry" | jq -r '.content // .hint // ""')"
-            hint_title="$(echo "$hint_entry"   | jq -r '.title // ""')"
-            hint_cost="$(echo "$hint_entry"    | jq -r '.cost // 0')"
-            hint_key="$(echo "$hint_entry"     | jq -r '.key // empty')"
-            req_keys="$(echo "$hint_entry"     | jq -r '[.requirements // [] | .[]] | join("\n")')"
+            hint_content="$(echo "$hint_entry" | jq -r '.content // .hint')"
+            hint_cost="$(echo "$hint_entry" | jq -r '.cost // 0')"
         fi
-
-        # Gated hints are created with blank content (filled in pass 3)
-        local post_content="$hint_content"
-        [[ -n "$req_keys" ]] && post_content=""
 
         local hint_data
         hint_data="$(jq -n \
             --argjson chal_id "$challenge_id" \
-            --arg content "$post_content" \
-            --arg title "$hint_title" \
+            --arg content "$hint_content" \
             --argjson cost "$hint_cost" \
-            '{challenge_id: $chal_id, content: $content, title: $title, cost: $cost}'
+            '{challenge_id: $chal_id, content: $content, cost: $cost}'
         )"
 
-        local response
-        response="$(ctfd_api_call POST "/api/v1/hints" "$hint_data")" || {
+        ctfd_api_call POST "/api/v1/hints" "$hint_data" >/dev/null || {
             log_warning "Failed to add hint"
             return 1
         }
-
-        local new_id
-        new_id="$(echo "$response" | jq -r '.data.id')"
-        [[ -n "$new_id" && "$new_id" != "null" ]] || {
-            log_warning "Could not read created hint id from response"
-            return 1
-        }
-
-        _hint_ids+=("$new_id")
-        _hint_real_content+=("$hint_content")
-        _hint_req_keys+=("$req_keys")
-        [[ -n "$hint_key" ]] && _hint_id_by_key["$hint_key"]="$new_id"
-
-        log_debug "Added hint (cost: $hint_cost${req_keys:+, gated})"
+        log_debug "Added hint (cost: $hint_cost)"
     done < <(echo "$challenge_data" | jq -c '.hints // [] | .[]')
-
-    # ── Passes 2 & 3: wire prerequisites, then reveal real content ──
-    local i
-    for i in "${!_hint_ids[@]}"; do
-        local req_keys="${_hint_req_keys[$i]}"
-        [[ -z "$req_keys" ]] && continue
-
-        local hid="${_hint_ids[$i]}"
-
-        local -a prereq_ids=()
-        local key
-        while IFS= read -r key; do
-            [[ -z "$key" ]] && continue
-            local rid="${_hint_id_by_key[$key]:-}"
-            [[ -n "$rid" ]] || {
-                log_warning "Hint prerequisite key '$key' is not defined among this challenge's hints"
-                return 1
-            }
-            prereq_ids+=("$rid")
-        done <<< "$req_keys"
-
-        local prereqs_json
-        prereqs_json="$(printf '%s\n' "${prereq_ids[@]}" | jq -R 'tonumber' | jq -sc '.')"
-
-        # Pass 2: prerequisites
-        ctfd_api_call PATCH "/api/v1/hints/$hid" \
-            "$(jq -n --argjson p "$prereqs_json" '{requirements: {prerequisites: $p}}')" >/dev/null || {
-            log_warning "Failed to set prerequisites for hint id $hid"
-            return 1
-        }
-
-        # Pass 3: real content
-        ctfd_api_call PATCH "/api/v1/hints/$hid" \
-            "$(jq -n --arg c "${_hint_real_content[$i]}" '{content: $c}')" >/dev/null || {
-            log_warning "Failed to reveal content for hint id $hid"
-            return 1
-        }
-
-        log_debug "Wired gated hint id $hid ($prereqs_json)"
-    done
 }
 
 # ── Tags ─────────────────────────────────────────────────────────────────────
@@ -365,29 +311,13 @@ ctfd_add_topics() {
     done < <(echo "$challenge_data" | jq -r '.topics // [] | .[]')
 }
 
-# ── Requirements normalisation ───────────────────────────────────────────────
-# The `requirements` field may be either a bare list of prerequisites or a
-# {prerequisites: [...], anonymize: bool} object. These helpers present a single
-# normalised view so the rest of the code never has to branch on the form.
-
-# Echoes the prerequisites as a compact JSON array (names and/or numeric IDs).
-_ctfd_requirement_prereqs() {
-    echo "$1" | jq -c '(.requirements // []) | if type == "object" then (.prerequisites // []) else . end'
-}
-
-# Echoes "true"/"false" — whether locked challenges should be anonymised ("???")
-# rather than hidden. Only meaningful with the object form; defaults to false.
-_ctfd_requirement_anonymize() {
-    echo "$1" | jq -r '(.requirements // {}) | if type == "object" then (.anonymize // false) else false end'
-}
-
 # ── Requirements pre-flight check ────────────────────────────────────────────
 
 ctfd_preflight_requirements() {
     local challenge_data="$1" challenge_name="$2"
 
     local requirements_json
-    requirements_json="$(_ctfd_requirement_prereqs "$challenge_data")"
+    requirements_json="$(echo "$challenge_data" | jq -c '.requirements // []')"
     [[ "$requirements_json" == "[]" || "$requirements_json" == "null" ]] && return 0
 
     log_debug "Pre-flight: resolving requirements for '$challenge_name'..."
@@ -411,62 +341,48 @@ ctfd_preflight_requirements() {
         fi
 
         log_debug "Pre-flight: requirement '$req_name' → ID $resolved_id OK"
-    done < <(echo "$requirements_json" | jq -c '.[]')
+    done < <(echo "$challenge_data" | jq -c '.requirements // [] | .[]')
 
     return 0
 }
 
 # ── Requirements ─────────────────────────────────────────────────────────────
 
-# _ctfd_resolve_requirement_ids CHALLENGE_DATA CHALLENGE_ID
-#   Resolves the challenge's declared requirements (numeric IDs taken as-is,
-#   string names resolved by lookup) and echoes a compact JSON array of numeric
-#   IDs. Echoes "[]" when no requirements are declared. Returns 1 on an API
-#   error, or when a named requirement cannot be found, or when a self-reference
-#   is detected.
-_ctfd_resolve_requirement_ids() {
+ctfd_add_requirements() {
     local challenge_data="$1" challenge_id="$2"
 
     local requirements_json
-    requirements_json="$(_ctfd_requirement_prereqs "$challenge_data")"
-    if [[ "$requirements_json" == "[]" || "$requirements_json" == "null" ]]; then
-        echo "[]"
-        return 0
-    fi
+    requirements_json="$(echo "$challenge_data" | jq -c '.requirements // []')"
+    [[ "$requirements_json" == "[]" || "$requirements_json" == "null" ]] && return 0
+
+    log_debug "Resolving requirements..."
 
     local -a prereq_ids=()
 
     while IFS= read -r req_entry; do
         [[ -z "$req_entry" || "$req_entry" == "null" ]] && continue
 
-        local resolved_id
         if echo "$req_entry" | jq -e 'type == "number"' >/dev/null 2>&1; then
             # Already a numeric ID
-            resolved_id="$(echo "$req_entry" | jq -r '.')"
+            prereq_ids+=("$(echo "$req_entry" | jq -r '.')")
         else
             # String name → resolve to ID; do NOT suppress errors or swallow failures
-            local req_name
+            local req_name resolved_id
             req_name="$(echo "$req_entry" | jq -r '.')"
             resolved_id="$(ctfd_get_challenge_id_by_name "$req_name")" || {
                 log_error "API error while resolving requirement '$req_name' for challenge ID $challenge_id"
                 return 1
             }
 
-            if [[ -z "$resolved_id" || "$resolved_id" == "null" ]]; then
+            if [[ -n "$resolved_id" && "$resolved_id" != "null" ]]; then
+                prereq_ids+=("$resolved_id")
+                log_debug "Resolved requirement '$req_name' → ID $resolved_id"
+            else
                 log_error "Requirement '$req_name' not found in CTFd — it must be ingested before challenge ID $challenge_id"
                 return 1
             fi
-            log_debug "Resolved requirement '$req_name' → ID $resolved_id"
         fi
-
-        # Reject self-requirements: a challenge cannot require itself.
-        if [[ "$resolved_id" == "$challenge_id" ]]; then
-            log_error "Challenge ID $challenge_id lists itself as a requirement — rejected"
-            return 1
-        fi
-
-        prereq_ids+=("$resolved_id")
-    done < <(echo "$requirements_json" | jq -c '.[]')
+    done < <(echo "$challenge_data" | jq -c '.requirements // [] | .[]')
 
     # Guard: requirements were declared but all entries were blank/null
     if [[ ${#prereq_ids[@]} -eq 0 ]]; then
@@ -474,24 +390,16 @@ _ctfd_resolve_requirement_ids() {
         return 1
     fi
 
-    printf '%s\n' "${prereq_ids[@]}" | jq -R 'tonumber' | jq -sc '.'
-}
-
-# ctfd_patch_requirements CHALLENGE_ID PREREQS_JSON_ARRAY [ANONYMIZE]
-#   PATCHes the prerequisite list onto a challenge (empty array clears it).
-#   ANONYMIZE ("true"/"false", default false) controls whether locked
-#   challenges show as "???" rather than being hidden entirely.
-ctfd_patch_requirements() {
-    local challenge_id="$1" prereqs_array="$2" anonymize="${3:-false}"
+    local prereqs_array
+    prereqs_array="$(printf '%s\n' "${prereq_ids[@]}" | jq -R 'tonumber' | jq -sc '.')"
 
     local req_payload
     req_payload="$(jq -n \
         --argjson prereqs "$prereqs_array" \
-        --argjson anon "$anonymize" \
-        '{requirements: {prerequisites: $prereqs, anonymize: $anon}}'
+        '{requirements: {prerequisites: $prereqs}}'
     )"
 
-    log_debug "Setting requirements on challenge ID $challenge_id: $prereqs_array (anonymize: $anonymize)"
+    log_debug "Setting requirements on challenge ID $challenge_id: $prereqs_array"
 
     ctfd_api_call PATCH "/api/v1/challenges/$challenge_id" "$req_payload" >/dev/null || {
         log_error "Failed to set requirements for challenge ID $challenge_id"
@@ -500,34 +408,3 @@ ctfd_patch_requirements() {
     log_debug "Requirements set"
 }
 
-# ctfd_add_requirements — set prerequisites during install. No-op when the
-# challenge declares no requirements.
-ctfd_add_requirements() {
-    local challenge_data="$1" challenge_id="$2"
-
-    local requirements_json
-    requirements_json="$(_ctfd_requirement_prereqs "$challenge_data")"
-    [[ "$requirements_json" == "[]" || "$requirements_json" == "null" ]] && return 0
-
-    log_debug "Resolving requirements..."
-
-    local prereqs_array anonymize
-    prereqs_array="$(_ctfd_resolve_requirement_ids "$challenge_data" "$challenge_id")" || return 1
-    anonymize="$(_ctfd_requirement_anonymize "$challenge_data")"
-
-    ctfd_patch_requirements "$challenge_id" "$prereqs_array" "$anonymize"
-}
-
-# ctfd_sync_requirements — set prerequisites to exactly the declared set,
-# clearing them when none are declared. Used by the second pass of sync, once
-# every challenge is guaranteed to exist, so name→ID resolution cannot fail on a
-# not-yet-synced prerequisite.
-ctfd_sync_requirements() {
-    local challenge_data="$1" challenge_id="$2"
-
-    local prereqs_array anonymize
-    prereqs_array="$(_ctfd_resolve_requirement_ids "$challenge_data" "$challenge_id")" || return 1
-    anonymize="$(_ctfd_requirement_anonymize "$challenge_data")"
-
-    ctfd_patch_requirements "$challenge_id" "$prereqs_array" "$anonymize"
-}

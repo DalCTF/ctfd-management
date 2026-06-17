@@ -89,56 +89,10 @@ _ctfd_build_challenge_payload() {
     echo "$api_data"
 }
 
-# ── Find challenges that depend on a given challenge ─────────────────────────
-
-# ctfd_challenge_dependents CHALLENGE_ID
-#   Echoes (newline-separated) the names of any *other* challenges that list
-#   CHALLENGE_ID among their requirement prerequisites. Empty output means none.
-#   Requirements only appear in the per-challenge detail view, so this fans out
-#   one GET per challenge — acceptable for the rare delete/rollback path.
-ctfd_challenge_dependents() {
-    local challenge_id="$1"
-
-    local list
-    list="$(ctfd_api_call GET "/api/v1/challenges?view=admin")" || return 1
-
-    local ids
-    ids="$(echo "$list" | jq -r '.data // [] | .[].id' 2>/dev/null)"
-    [[ -z "$ids" ]] && return 0
-
-    local id detail
-    while IFS= read -r id; do
-        [[ -z "$id" || "$id" == "null" || "$id" == "$challenge_id" ]] && continue
-        detail="$(ctfd_api_call GET "/api/v1/challenges/$id")" || continue
-        if echo "$detail" | jq -e --argjson target "$challenge_id" \
-            '(.data.requirements.prerequisites // []) | index($target) != null' >/dev/null 2>&1; then
-            echo "$detail" | jq -r '.data.name'
-        fi
-    done <<< "$ids"
-}
-
 # ── Delete a challenge and all its owned resources ───────────────────────────
 
-# ctfd_delete_challenge CHALLENGE_ID [NAME] [FORCE]
-#   Refuses to delete a challenge that other challenges require as a
-#   prerequisite, since CTFd stores prerequisites as raw IDs and does not
-#   cascade-clean them — deleting (and later recreating) the target would orphan
-#   those references. Pass FORCE=true to override the guard.
 ctfd_delete_challenge() {
-    local challenge_id="$1" challenge_name="${2:-ID $1}" force="${3:-false}"
-
-    if [[ "$force" != "true" ]]; then
-        local dependents
-        dependents="$(ctfd_challenge_dependents "$challenge_id" 2>/dev/null)" || dependents=""
-        if [[ -n "$dependents" ]]; then
-            log_error "Refusing to delete challenge '$challenge_name' (ID $challenge_id) — it is a prerequisite for:"
-            while IFS= read -r dep; do
-                [[ -n "$dep" ]] && log_error "  - $dep"
-            done <<< "$dependents"
-            log_error "Remove those requirements first, or delete with force to override."
-            return 1
-        fi
-    fi
+    local challenge_id="$1" challenge_name="${2:-ID $1}"
 
     # Best-effort file cleanup first (CTFd may not cascade storage deletion)
     ctfd_delete_challenge_files "$challenge_id" 2>/dev/null || \
@@ -218,9 +172,7 @@ ctfd_install_challenge() {
     _rollback_install() {
         local step="$1"
         log_error "Failed to attach $step for '$name' — rolling back"
-        # force: this challenge was just created, so under topological install
-        # order nothing can depend on it yet — skip the dependents guard.
-        if ctfd_delete_challenge "$challenge_id" "$name" "true"; then
+        if ctfd_delete_challenge "$challenge_id" "$name"; then
             log_warning "Rolled back: challenge '$name' has been removed from CTFd"
         fi
         return 1
@@ -277,49 +229,26 @@ ctfd_sync_challenge() {
         return 1
     }
 
-    # Refresh owned sub-resources by clearing then recreating from the YAML so
-    # that edits (and removals) propagate. The parent challenge is PATCHed in
-    # place above — its ID never changes — so prerequisite references that other
-    # challenges hold to this one stay valid. Requirements are intentionally NOT
-    # set here: they are wired in a second pass (see sync_challenges) once every
-    # challenge is guaranteed to exist, making name→ID resolution order-safe.
-    log_debug "Refreshing flags for: $name"
-    ctfd_delete_challenge_flags "$challenge_id" || \
-        log_warning "Could not cleanly delete existing flags for: $name (proceeding anyway)"
-    ctfd_add_flags "$challenge_data" "$challenge_id" "$challenge_path" || \
-        log_warning "Some flags failed to re-add for: $name"
+    local files_json
+    files_json="$(echo "$challenge_data" | jq -c 'if has("files") then .files else null end')"
+    if [[ "$files_json" != "null" && "$files_json" != "[]" ]]; then
+        # Only replace files explicitly declared in challenge.yml. Other CTFd
+        # attachments may be used by descriptions/pages and must be preserved.
+        ctfd_preflight_files "$challenge_data" "$challenge_path" "$name" || return 1
 
-    log_debug "Refreshing hints for: $name"
-    ctfd_delete_challenge_hints "$challenge_id" || \
-        log_warning "Could not cleanly delete existing hints for: $name (proceeding anyway)"
-    ctfd_add_hints "$challenge_data" "$challenge_id" || \
-        log_warning "Some hints failed to re-add for: $name"
-
-    log_debug "Refreshing tags for: $name"
-    ctfd_delete_challenge_tags "$challenge_id" || \
-        log_warning "Could not cleanly delete existing tags for: $name (proceeding anyway)"
-    ctfd_add_tags "$challenge_data" "$challenge_id" || \
-        log_warning "Some tags failed to re-add for: $name"
-
-    log_debug "Refreshing topics for: $name"
-    ctfd_delete_challenge_topics "$challenge_id" || \
-        log_warning "Could not cleanly delete existing topics for: $name (proceeding anyway)"
-    ctfd_add_topics "$challenge_data" "$challenge_id" || \
-        log_warning "Some topics failed to re-add for: $name"
-
-    log_debug "Refreshing files for: $name"
-    ctfd_delete_challenge_files "$challenge_id" || \
-        log_warning "Could not cleanly delete existing files for: $name (proceeding anyway)"
-    ctfd_upload_challenge_files "$challenge_data" "$challenge_id" "$challenge_path" || \
-        log_warning "Some files failed to re-upload for: $name"
+        log_debug "Refreshing declared files for: $name"
+        ctfd_replace_declared_challenge_files "$challenge_data" "$challenge_id" "$challenge_path" || {
+            log_error "Some declared files failed to refresh for: $name"
+            return 1
+        }
+    elif [[ "$files_json" == "[]" ]]; then
+        log_debug "Empty files field declared for: $name; preserving existing attachments"
+    else
+        log_debug "No files field declared for: $name; preserving existing attachments"
+    fi
     return 0
 }
 
-# ── Sync only a challenge's requirements (second pass) ────────────────────────
-
-# ctfd_sync_challenge_requirements CHALLENGE_PATH
-#   Resolves and sets the challenge's prerequisites. Run after every challenge
-#   has been synced, so a named prerequisite is guaranteed to exist in CTFd.
 ctfd_sync_challenge_requirements() {
     local challenge_path="$1"
     local yml_file="$challenge_path/challenge.yml"
@@ -329,8 +258,13 @@ ctfd_sync_challenge_requirements() {
         return 1
     }
 
+    log_debug "Parsing challenge YAML for requirements: $yml_file"
     local challenge_data
     challenge_data="$(parse_challenge_yaml "$yml_file")" || return 1
+
+    local requirements_json
+    requirements_json="$(echo "$challenge_data" | jq -c '.requirements // []')"
+    [[ "$requirements_json" == "[]" || "$requirements_json" == "null" ]] && return 0
 
     local name
     name="$(echo "$challenge_data" | jq -r '.name // empty')"
@@ -338,13 +272,15 @@ ctfd_sync_challenge_requirements() {
 
     local challenge_id
     challenge_id="$(ctfd_get_challenge_id_by_name "$name")" || {
-        log_error "Challenge '$name' not found in CTFd while setting requirements"
+        log_error "Challenge '$name' not found in CTFd — use ingest to create it first"
         return 1
     }
     [[ -n "$challenge_id" && "$challenge_id" != "null" ]] || {
-        log_error "Challenge '$name' not found in CTFd while setting requirements"
+        log_error "Challenge '$name' not found in CTFd — use ingest to create it first"
         return 1
     }
 
-    ctfd_sync_requirements "$challenge_data" "$challenge_id"
+    ctfd_preflight_requirements "$challenge_data" "$name" || return 1
+    ctfd_add_requirements "$challenge_data" "$challenge_id"
 }
+
